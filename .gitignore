@@ -6,3 +6,4 @@ prolog/catalogo_generado.pl
 .metals/
 .vscode/
 project/.bloop/
+python/historial.json

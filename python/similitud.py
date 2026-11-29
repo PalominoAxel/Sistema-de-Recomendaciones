@@ -71,6 +71,15 @@ class MotorSimilitud:
         orden = np.argsort(fila)[::-1][:n]
         return [(self.catalogo[i], float(fila[i])) for i in orden]
 
+    def entre(self, a, b) -> float:
+        """Similitud coseno entre dos productos."""
+        return float(self.similitud[self._pos[a.id], self._pos[b.id]])
+
+    def submatriz(self, productos) -> np.ndarray:
+        """Submatriz de similitud de un subconjunto de productos."""
+        posiciones = [self._pos[p.id] for p in productos]
+        return self.similitud[np.ix_(posiciones, posiciones)]
+
     def para_carrito(self, ids, n: int = 3) -> list:
         """Recomienda productos fuera del carrito: promedio de similitud
         contra los productos del carrito (media por columnas)."""

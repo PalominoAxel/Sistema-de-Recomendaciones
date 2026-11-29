@@ -13,10 +13,16 @@ Ejecutar desde la raiz del proyecto:
 
 import time
 
+import altair as alt
+import numpy as np
+import pandas as pd
 import streamlit as st
 
 from carrito import Carrito, StockInsuficiente
+from catalogo import ORDENES, aviso_stock, filtrar_catalogo
+from comparar import cotizacion_a_csv, tabla_comparacion, totales_por_tipo
 from estadisticas import mas_caros, promedio_por_categoria, resumen_precios
+from historial import Historial
 from modelos import CLIENTES_DISPONIBLES
 from prolog_bridge import MotorPrologo
 from scala_bridge import MotorScala
@@ -45,6 +51,9 @@ st.markdown(
 .dcto {color:#16a34a; font-weight:700; font-size:.85rem; margin-left:6px;}
 .stock-ok {color:#16a34a; font-size:.8rem;}
 .stock-no {color:#dc2626; font-size:.8rem; font-weight:700;}
+.stock-poco {color:#d97706; font-size:.8rem; font-weight:700;}
+.barra {height:5px; border-radius:4px; background:rgba(128,128,128,.25); margin-top:5px;}
+.barra > div {height:100%; border-radius:4px;}
 .cadena {font-size:1.05rem;}
 .cadena b {padding:3px 10px; border-radius:8px; background:rgba(59,130,246,.15);}
 </style>
@@ -95,6 +104,34 @@ def bonito(atomo: str) -> str:
 estado = st.session_state
 estado.setdefault("carrito", Carrito())
 estado.setdefault("cotizacion_final", None)
+estado.setdefault("clave_final", None)   # (tipo, nombre) para el que se calculo
+estado.setdefault("deseos", set())       # accesorios elegidos (lista de deseos)
+
+
+def vaciar_carrito():
+    estado.carrito.vaciar()
+    estado.cotizacion_final = None
+
+
+def cambiar_cantidad(id_producto: int):
+    estado.carrito.fijar(id_producto, estado[f"cant{id_producto}"])
+    estado.cotizacion_final = None
+
+
+def quitar_del_carrito(id_producto: int):
+    estado.carrito.quitar(id_producto)
+    estado.cotizacion_final = None
+
+
+def alternar_deseo(accesorio: str):
+    estado.deseos ^= {accesorio}  # diferencia simetrica: agrega o quita
+
+
+def finalizar_compra(cotizacion, cliente_nombre: str, tipo: str):
+    Historial().registrar(cliente_nombre, tipo, cotizacion, estado.deseos)
+    vaciar_carrito()
+    estado.deseos = set()
+    st.toast("Compra registrada en el historial", icon="✅")
 
 # ---------------------------------------------------------------- sidebar
 with st.sidebar:
@@ -110,17 +147,25 @@ with st.sidebar:
     cliente = clase(nombre.strip() or "Invitado")
     st.info(f"**{cliente.nombre}** · {cliente.beneficio()}")
 
-with st.spinner("Ejecutando Módulo Scala (precios para tu tipo de cliente)..."):
-    cotizacion, segundos_scala = cotizar(cliente.tipo, "catalogo", ())
-catalogo = cotizacion.catalogo
-por_id = {p.id: p for p in catalogo}
-hechos = tuple(cotizacion.hechos_prolog)
-with st.spinner("Preparando base de conocimiento Prolog..."):
-    motor_prolog(hechos)
+try:
+    with st.spinner("Ejecutando Módulo Scala (precios para tu tipo de cliente)..."):
+        cotizacion, segundos_scala = cotizar(cliente.tipo, "catalogo", ())
+    catalogo = cotizacion.catalogo
+    por_id = {p.id: p for p in catalogo}
+    hechos = tuple(cotizacion.hechos_prolog)
+    with st.spinner("Preparando base de conocimiento Prolog..."):
+        motor_prolog(hechos)
+except (FileNotFoundError, RuntimeError, ValueError, OSError) as error:
+    st.error("No se pudo ejecutar un motor externo. Verifica que `scala-cli` (Scala) y "
+             "`swipl` (Prolog) estén instalados y que el proyecto esté completo.")
+    st.code(str(error))
+    st.stop()
 
 with st.sidebar:
     st.divider()
-    st.subheader("Filtros")
+    st.subheader("Buscar y filtrar")
+    busqueda = st.text_input("Buscar", placeholder="Ej: laptop, ropa, silla...")
+    orden = st.selectbox("Ordenar por", list(ORDENES), format_func=ORDENES.get)
     categorias = sorted({p.categoria for p in catalogo})
     elegidas = st.multiselect("Categorías", categorias, default=categorias, format_func=bonito)
     tope = max(p.precio for p in catalogo)
@@ -128,7 +173,17 @@ with st.sidebar:
     solo_stock = st.toggle("Solo con stock", value=False)
     st.divider()
     unidades = len(estado.carrito)
-    st.metric("🛒 Carrito", f"{unidades} unidad(es)")
+    st.subheader(f"🛒 Carrito ({unidades})")
+    if estado.carrito:
+        for id_, cant in estado.carrito:
+            st.markdown(f"{cant} × {por_id[id_].nombre_legible}")
+        st.metric("Total estimado", f"${estado.carrito.total_local(por_id):,.2f}",
+                  help="Estimación local con NumPy (producto punto). El total oficial lo calcula Scala.")
+        st.button("🧹 Vaciar carrito", on_click=vaciar_carrito, width="stretch")
+    else:
+        st.caption("Vacío")
+    if estado.deseos:
+        st.caption(f"🧩 {len(estado.deseos)} accesorio(s) en tu lista de deseos")
     st.caption(f"Scala respondió en {segundos_scala:.1f}s · {len(catalogo)} productos · "
                f"{len(hechos)} hechos es_un/2 enviados a Prolog")
 
@@ -189,17 +244,17 @@ def agregar(producto):
 
 
 # ---------------------------------------------------------------- pestañas
-tab_catalogo, tab_carrito, tab_red, tab_como = st.tabs(
-    ["🛍️ Catálogo", f"🛒 Carrito ({unidades})", "🕸️ Red semántica", "⚙️ Cómo funciona"]
+(tab_catalogo, tab_comparar, tab_carrito, tab_historial,
+ tab_red, tab_sim, tab_como) = st.tabs(
+    ["🛍️ Catálogo", "⚖️ Comparar", f"🛒 Carrito ({unidades})", "🧾 Historial",
+     "🕸️ Red semántica", "📐 Similitud", "⚙️ Cómo funciona"]
 )
 
 with tab_catalogo:
-    visibles = [
-        p for p in catalogo
-        if p.categoria in elegidas
-        and rango[0] <= p.precio_final <= rango[1]
-        and (p.stock > 0 or not solo_stock)
-    ]
+    visibles = filtrar_catalogo(catalogo, busqueda, elegidas, rango, solo_stock, orden)
+    stock_maximo = max(p.stock for p in catalogo) or 1
+    if not visibles:
+        st.info("Ningún producto coincide con la búsqueda y los filtros.")
     st.caption(f"Mostrando {len(visibles)} de {len(catalogo)} productos · "
                f"precios calculados por Scala para cliente **{cliente.tipo}**")
     if visibles:
@@ -217,8 +272,15 @@ with tab_catalogo:
             color = COLORES_CATEGORIA.get(p.categoria, "#64748b")
             descuento = (f"<span class='tachado'>${p.precio:,.2f}</span>"
                          f"<span class='dcto'>-{p.descuento:.0%}</span>") if p.descuento else ""
-            stock = (f"<span class='stock-ok'>● {p.stock} en stock</span>" if p.stock
-                     else "<span class='stock-no'>● Agotado</span>")
+            nivel = aviso_stock(p)
+            stock = {
+                "ok": f"<span class='stock-ok'>● {p.stock} en stock</span>",
+                "poco": f"<span class='stock-poco'>● ¡Quedan solo {p.stock}!</span>",
+                "agotado": "<span class='stock-no'>● Agotado</span>",
+            }[nivel]
+            color_barra = {"ok": "#16a34a", "poco": "#d97706", "agotado": "#dc2626"}[nivel]
+            barra = (f"<div class='barra'><div style='width:{p.stock / stock_maximo:.0%};"
+                     f"background:{color_barra}'></div></div>")
             st.markdown(
                 f"""<div class='tarjeta'>
                 <div class='icono'>{ICONOS.get(p.subtipo, '📦')}</div>
@@ -226,16 +288,33 @@ with tab_catalogo:
                 <span class='chip' style='background:{color}'>{bonito(p.categoria)}</span>
                 <span class='chip' style='background:#64748b'>{bonito(p.subtipo)}</span>
                 <div style='margin-top:8px'><span class='precio'>${p.precio_final:,.2f}</span>{descuento}</div>
-                {stock}</div>""",
+                {stock}{barra}</div>""",
                 unsafe_allow_html=True,
             )
             b1, b2 = st.columns(2)
             if b1.button("🧠 Recomendar", key=f"rec{p.id}", width="stretch"):
                 ver_recomendacion(p)
-            if b2.button("➕ Agregar", key=f"add{p.id}", width="stretch",
-                         disabled=p.stock == 0, type="primary"):
-                agregar(p)
-                st.rerun()
+            b2.button("➕ Agregar", key=f"add{p.id}", width="stretch",
+                      disabled=p.stock == 0, type="primary", on_click=agregar, args=(p,))
+
+with tab_comparar:
+    st.caption("Elige de 2 a 4 productos: precios y descuentos vienen de Scala; herencia, "
+               "propiedades y accesorios de Prolog; la similitud de NumPy.")
+    por_nombre = {p.nombre: p for p in catalogo}
+    elegidos = st.multiselect("Productos a comparar", list(por_nombre), max_selections=4,
+                              format_func=bonito)
+    if len(elegidos) < 2:
+        st.info("Selecciona al menos dos productos.")
+    else:
+        prods = [por_nombre[n] for n in elegidos]
+        datos_prolog = {p.nombre: consultar(hechos, p.nombre) for p in prods}
+        st.dataframe(pd.DataFrame(tabla_comparacion(prods, datos_prolog)).set_index("Característica"),
+                     width="stretch")
+        st.markdown("**Similitud coseno entre los productos elegidos (NumPy)**")
+        etiquetas = [bonito(p.nombre) for p in prods]
+        sub_matriz = motor_similitud(hechos, cliente.tipo).submatriz(prods)
+        st.dataframe(pd.DataFrame(sub_matriz.round(2), index=etiquetas, columns=etiquetas),
+                     width="stretch")
 
 with tab_carrito:
     if not estado.carrito:
@@ -246,17 +325,15 @@ with tab_carrito:
             c1, c2, c3, c4 = st.columns([5, 2, 2, 1])
             c1.markdown(f"{ICONOS.get(p.subtipo, '📦')} **{p.nombre_legible}**  \n"
                         f"<small>${p.precio_final:,.2f} c/u</small>", unsafe_allow_html=True)
-            nueva = c2.number_input("Cantidad", 1, p.stock, cantidad, key=f"cant{id_}",
-                                    label_visibility="collapsed")
-            if nueva != cantidad:
-                estado.carrito.fijar(id_, nueva)
-                estado.cotizacion_final = None
-                st.rerun()
+            # El widget conserva su propio valor entre ejecuciones: se sincroniza con
+            # el carrito antes de dibujarlo (si no, "Agregar" desde el catalogo
+            # quedaria pisado por la cantidad vieja del widget).
+            estado[f"cant{id_}"] = cantidad
+            c2.number_input("Cantidad", 1, p.stock, key=f"cant{id_}",
+                            label_visibility="collapsed",
+                            on_change=cambiar_cantidad, args=(id_,))
             c3.markdown(f"**${p.precio_final * cantidad:,.2f}**")
-            if c4.button("🗑️", key=f"del{id_}"):
-                estado.carrito.quitar(id_)
-                estado.cotizacion_final = None
-                st.rerun()
+            c4.button("🗑️", key=f"del{id_}", on_click=quitar_del_carrito, args=(id_,))
 
         st.divider()
         if st.button("💳 Calcular total con Scala", type="primary"):
@@ -264,7 +341,9 @@ with tab_carrito:
                 estado.cotizacion_final, _ = cotizar(
                     cliente.tipo, cliente.nombre, tuple(sorted(estado.carrito.como_dict().items()))
                 )
-        final = estado.cotizacion_final
+                estado.clave_final = (cliente.tipo, cliente.nombre)
+        # Un total calculado para otro tipo de cliente u otro nombre ya no vale.
+        final = estado.cotizacion_final if estado.clave_final == (cliente.tipo, cliente.nombre) else None
         if final:
             m1, m2, m3 = st.columns(3)
             m1.metric("Subtotal sin descuento", f"${final.subtotal:,.2f}")
@@ -276,6 +355,32 @@ with tab_carrito:
         else:
             st.caption("El total oficial lo calcula Scala; presiona el botón para obtenerlo.")
 
+        if final:
+            b_csv, b_fin = st.columns(2)
+            b_csv.download_button(
+                "⬇️ Descargar cotización (CSV)",
+                cotizacion_a_csv(final, cliente.nombre, cliente.tipo, estado.deseos),
+                file_name="cotizacion.csv", mime="text/csv", width="stretch")
+            b_fin.button("✅ Finalizar compra", type="primary", width="stretch",
+                         on_click=finalizar_compra, args=(final, cliente.nombre, cliente.tipo))
+
+        clave_carrito = tuple(sorted(estado.carrito.como_dict().items()))
+        st.subheader("🔀 ¿Cuánto pagaría con cada tipo de cliente?")
+        if st.button("Comparar tipos de cliente (3 llamadas a Scala)"):
+            with st.spinner("Scala está cotizando para regular, premium y nuevo..."):
+                resultados = totales_por_tipo(
+                    lambda tipo: cotizar(tipo, cliente.nombre, clave_carrito)[0])
+            estado.comparacion_tipos = (clave_carrito, resultados)
+        comparacion = estado.get("comparacion_tipos")
+        if comparacion and comparacion[0] == clave_carrito:
+            tabla = pd.DataFrame(
+                [{"Tipo": tipo.capitalize(), "Subtotal": s, "Total": t, "Ahorro": ah}
+                 for tipo, (s, t, ah) in comparacion[1].items()]
+            ).set_index("Tipo").round(2)
+            c_tabla, c_graf = st.columns([2, 3])
+            c_tabla.dataframe(tabla, width="stretch")
+            c_graf.bar_chart(tabla[["Total", "Ahorro"]])
+
         st.subheader("🧠 Completa tu compra")
         sugerencias = {}
         for id_, _ in estado.carrito:
@@ -284,8 +389,14 @@ with tab_carrito:
         if sugerencias:
             cols = st.columns(3)
             for i, (acc, origen) in enumerate(sugerencias.items()):
-                cols[i % 3].markdown(f"🧩 **{bonito(acc)}**  \n<small>para {', '.join(origen)}</small>",
-                                     unsafe_allow_html=True)
+                with cols[i % 3]:
+                    st.markdown(f"🧩 **{bonito(acc)}**  \n<small>para {', '.join(origen)}</small>",
+                                unsafe_allow_html=True)
+                    st.button("✅ En tu lista (quitar)" if acc in estado.deseos else "➕ Agregar a mi lista",
+                              key=f"deseo_{acc}", on_click=alternar_deseo, args=(acc,))
+        if estado.deseos:
+            st.caption("Tu lista de deseos (accesorios sin precio en el catálogo): "
+                       + ", ".join(bonito(a) for a in sorted(estado.deseos)))
 
         similares = motor_similitud(hechos, cliente.tipo).para_carrito(
             [id_ for id_, _ in estado.carrito])
@@ -297,6 +408,47 @@ with tab_carrito:
                 cols[i % 3].markdown(f"{ICONOS.get(p.subtipo, '📦')} **{p.nombre_legible}**  \n"
                                      f"<small>similitud {s:.2f} · ${p.precio_final:,.2f}</small>",
                                      unsafe_allow_html=True)
+
+with tab_historial:
+    historial = Historial()
+    compras = historial.cargar()
+    if not compras:
+        st.info("Aún no hay compras. Calcula el total de un carrito y pulsa «Finalizar compra».")
+    else:
+        r = historial.resumen()
+        h1, h2, h3, h4 = st.columns(4)
+        h1.metric("Compras", r["compras"])
+        h2.metric("Total gastado", f"${r['gastado']:,.2f}")
+        h3.metric("Total ahorrado", f"${r['ahorrado']:,.2f}")
+        h4.metric("Promedio por compra", f"${r['promedio']:,.2f}")
+        for compra in reversed(compras):
+            with st.expander(f"{compra['fecha']} · {compra['cliente']} ({compra['tipo']}) · "
+                             f"${compra['total']:,.2f}"):
+                st.dataframe(pd.DataFrame(compra["lineas"]), width="stretch", hide_index=True)
+                if compra.get("lista_deseos"):
+                    st.caption("Lista de deseos: " + ", ".join(compra["lista_deseos"]))
+        st.button("🗑️ Borrar historial", on_click=historial.limpiar)
+        st.caption("Guardado en `python/historial.json`.")
+
+with tab_sim:
+    motor_sim = motor_similitud(hechos, cliente.tipo)
+    n = len(motor_sim.catalogo)
+    nombres = [bonito(p.nombre) for p in motor_sim.catalogo]
+    st.caption(f"Matriz de características {motor_sim.matriz.shape[0]}×{motor_sim.matriz.shape[1]} "
+               f"(herencia, propiedades, accesorios y precio) → similitud coseno {n}×{n} con "
+               "`A @ Aᵀ`. Más oscuro = más parecidos.")
+    largo = pd.DataFrame({
+        "producto": np.repeat(nombres, n),
+        "contra": nombres * n,
+        "similitud": motor_sim.similitud.ravel(),
+    })
+    mapa = alt.Chart(largo).mark_rect().encode(
+        x=alt.X("contra:N", sort=nombres, title=None),
+        y=alt.Y("producto:N", sort=nombres, title=None),
+        color=alt.Color("similitud:Q", scale=alt.Scale(scheme="blues", domain=[0, 1])),
+        tooltip=["producto", "contra", alt.Tooltip("similitud:Q", format=".2f")],
+    ).properties(height=560)
+    st.altair_chart(mapa, width="stretch")
 
 with tab_red:
     red = red_semantica(hechos)
