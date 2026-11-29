@@ -92,6 +92,36 @@ class TestInterfaz(unittest.TestCase):
         deseo.click().run()
         self.assertEqual(len(self.at.session_state["deseos"]), 1)
 
+    # ---- cobertura de cada pestana y control -------------------------------
+    def _widget(self, coleccion, etiqueta):
+        return [w for w in coleccion if w.label == etiqueta][0]
+
+    def test_comparar_productos(self):
+        sel = self._widget(self.at.multiselect, "Productos a comparar")
+        sel.set_value(["laptop_hp", "laptop_dell"]).run()
+        self.assertEqual(len(self.at.exception), 0, [e.value for e in self.at.exception])
+        self.assertGreaterEqual(len(self.at.dataframe), 2)  # tabla + matriz de similitud
+        sel = self._widget(self.at.multiselect, "Productos a comparar")
+        sel.set_value(["laptop_hp", "tv_lg", "camisa_polo", "silla_oficina"]).run()
+        self.assertEqual(len(self.at.exception), 0, [e.value for e in self.at.exception])
+
+    def test_comparar_con_un_solo_producto_avisa(self):
+        sel = self._widget(self.at.multiselect, "Productos a comparar")
+        sel.set_value(["laptop_hp"]).run()
+        self.assertEqual(len(self.at.exception), 0)
+
+    def test_mapa_de_similitud(self):
+        self.assertEqual(len(self.at.exception), 0)
+        self.assertGreaterEqual(len(self.at.get("vega_lite_chart")), 2)  # barras + mapa de calor
+
+    def test_orden_y_filtros(self):
+        for clave in ("precio_asc", "precio_desc", "descuento", "nombre", "original"):
+            self._widget(self.at.selectbox, "Ordenar por").set_value(clave).run()
+            self.assertEqual(len(self.at.exception), 0, clave)
+        self._widget(self.at.multiselect, "Categorías").set_value(["ropa"]).run()
+        agregar = [b for b in self.at.button if b.key and b.key.startswith("add")]
+        self.assertEqual(len(agregar), 8)  # 4 subtipos de ropa x 2 productos
+
 
 if __name__ == "__main__":
     unittest.main()

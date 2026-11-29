@@ -90,8 +90,9 @@ def red_semantica(hechos: tuple) -> dict:
     return motor_prolog(hechos).exportar_red()
 
 
-@st.cache_resource(show_spinner=False)
 def motor_similitud(hechos: tuple, tipo: str) -> MotorSimilitud:
+    # Sin cache propio: construirlo cuesta milisegundos (21x21) y asi nunca
+    # queda una instancia vieja si cambia la clase. Sus entradas si estan cacheadas.
     cot, _ = cotizar(tipo, "catalogo", ())
     return MotorSimilitud(cot.catalogo, red_semantica(hechos))
 
