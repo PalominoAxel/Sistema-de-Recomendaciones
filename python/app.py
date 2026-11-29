@@ -15,9 +15,12 @@ import time
 
 import streamlit as st
 
+from carrito import Carrito, StockInsuficiente
+from estadisticas import mas_caros, promedio_por_categoria, resumen_precios
 from modelos import CLIENTES_DISPONIBLES
 from prolog_bridge import MotorPrologo
 from scala_bridge import MotorScala
+from similitud import MotorSimilitud
 
 st.set_page_config(page_title="Motor de Recomendación", page_icon="🛍️", layout="wide")
 
@@ -78,13 +81,19 @@ def red_semantica(hechos: tuple) -> dict:
     return motor_prolog(hechos).exportar_red()
 
 
+@st.cache_resource(show_spinner=False)
+def motor_similitud(hechos: tuple, tipo: str) -> MotorSimilitud:
+    cot, _ = cotizar(tipo, "catalogo", ())
+    return MotorSimilitud(cot.catalogo, red_semantica(hechos))
+
+
 def bonito(atomo: str) -> str:
     return atomo.replace("_", " ").capitalize()
 
 
 # ---------------------------------------------------------------- estado
 estado = st.session_state
-estado.setdefault("carrito", {})        # {id_producto: cantidad}
+estado.setdefault("carrito", Carrito())
 estado.setdefault("cotizacion_final", None)
 
 # ---------------------------------------------------------------- sidebar
@@ -118,7 +127,7 @@ with st.sidebar:
     rango = st.slider("Rango de precio final ($)", 0.0, float(tope), (0.0, float(tope)), step=10.0)
     solo_stock = st.toggle("Solo con stock", value=False)
     st.divider()
-    unidades = sum(estado.carrito.values())
+    unidades = len(estado.carrito)
     st.metric("🛒 Carrito", f"{unidades} unidad(es)")
     st.caption(f"Scala respondió en {segundos_scala:.1f}s · {len(catalogo)} productos · "
                f"{len(hechos)} hechos es_un/2 enviados a Prolog")
@@ -143,6 +152,9 @@ def ver_recomendacion(producto):
         for acc in datos["accesorios"] or ["(ninguno)"]:
             st.markdown(f"- 🧩 {bonito(acc)}")
     st.graphviz_chart(grafo_producto(producto, datos), width="stretch")
+    st.markdown("**Productos parecidos (similitud coseno con NumPy)**")
+    for otro, puntaje in motor_similitud(hechos, cliente.tipo).parecidos(producto):
+        st.markdown(f"- {ICONOS.get(otro.subtipo, '📦')} {otro.nombre_legible} · `{puntaje:.2f}`")
 
 
 def grafo_producto(producto, datos) -> str:
@@ -163,11 +175,11 @@ def grafo_producto(producto, datos) -> str:
 
 
 def agregar(producto):
-    actual = estado.carrito.get(producto.id, 0)
-    if actual >= producto.stock:
+    try:
+        estado.carrito.agregar(producto)
+    except StockInsuficiente:
         st.toast(f"No hay más stock de {producto.nombre_legible}", icon="⚠️")
         return
-    estado.carrito[producto.id] = actual + 1
     estado.cotizacion_final = None
     datos = consultar(hechos, producto.nombre)
     sugeridos = ", ".join(bonito(a) for a in datos["accesorios"][:3])
@@ -190,6 +202,15 @@ with tab_catalogo:
     ]
     st.caption(f"Mostrando {len(visibles)} de {len(catalogo)} productos · "
                f"precios calculados por Scala para cliente **{cliente.tipo}**")
+    if visibles:
+        r = resumen_precios(visibles, final=True)
+        s1, s2, s3, s4 = st.columns(4)
+        s1.metric("Mínimo", f"${r.minimo:,.2f}")
+        s2.metric("Promedio", f"${r.promedio:,.2f}")
+        s3.metric("Máximo", f"${r.maximo:,.2f}")
+        s4.metric("Más caro", mas_caros(visibles, 1)[0].nombre_legible)
+        with st.expander("Promedio por categoría (NumPy)"):
+            st.bar_chart(promedio_por_categoria(visibles))
     columnas = st.columns(3)
     for indice, p in enumerate(visibles):
         with columnas[indice % 3]:
@@ -220,7 +241,7 @@ with tab_carrito:
     if not estado.carrito:
         st.info("Tu carrito está vacío. Agrega productos desde el catálogo.")
     else:
-        for id_, cantidad in list(estado.carrito.items()):
+        for id_, cantidad in estado.carrito:
             p = por_id[id_]
             c1, c2, c3, c4 = st.columns([5, 2, 2, 1])
             c1.markdown(f"{ICONOS.get(p.subtipo, '📦')} **{p.nombre_legible}**  \n"
@@ -228,12 +249,12 @@ with tab_carrito:
             nueva = c2.number_input("Cantidad", 1, p.stock, cantidad, key=f"cant{id_}",
                                     label_visibility="collapsed")
             if nueva != cantidad:
-                estado.carrito[id_] = nueva
+                estado.carrito.fijar(id_, nueva)
                 estado.cotizacion_final = None
                 st.rerun()
             c3.markdown(f"**${p.precio_final * cantidad:,.2f}**")
             if c4.button("🗑️", key=f"del{id_}"):
-                del estado.carrito[id_]
+                estado.carrito.quitar(id_)
                 estado.cotizacion_final = None
                 st.rerun()
 
@@ -241,7 +262,7 @@ with tab_carrito:
         if st.button("💳 Calcular total con Scala", type="primary"):
             with st.spinner("Scala está calculando el carrito (map + sum + pattern matching)..."):
                 estado.cotizacion_final, _ = cotizar(
-                    cliente.tipo, cliente.nombre, tuple(sorted(estado.carrito.items()))
+                    cliente.tipo, cliente.nombre, tuple(sorted(estado.carrito.como_dict().items()))
                 )
         final = estado.cotizacion_final
         if final:
@@ -257,13 +278,24 @@ with tab_carrito:
 
         st.subheader("🧠 Completa tu compra")
         sugerencias = {}
-        for id_ in estado.carrito:
+        for id_, _ in estado.carrito:
             for acc in consultar(hechos, por_id[id_].nombre)["accesorios"]:
                 sugerencias.setdefault(acc, []).append(por_id[id_].nombre_legible)
         if sugerencias:
             cols = st.columns(3)
             for i, (acc, origen) in enumerate(sugerencias.items()):
                 cols[i % 3].markdown(f"🧩 **{bonito(acc)}**  \n<small>para {', '.join(origen)}</small>",
+                                     unsafe_allow_html=True)
+
+        similares = motor_similitud(hechos, cliente.tipo).para_carrito(
+            [id_ for id_, _ in estado.carrito])
+        if similares:
+            st.subheader("📐 Productos parecidos a tu carrito")
+            st.caption("Similitud coseno calculada con NumPy sobre la red semántica.")
+            cols = st.columns(3)
+            for i, (p, s) in enumerate(similares):
+                cols[i % 3].markdown(f"{ICONOS.get(p.subtipo, '📦')} **{p.nombre_legible}**  \n"
+                                     f"<small>similitud {s:.2f} · ${p.precio_final:,.2f}</small>",
                                      unsafe_allow_html=True)
 
 with tab_red:

@@ -5,11 +5,12 @@ catalogo), invoca al Modulo Prolog (red semantica de recomendaciones)
 y combina ambas respuestas en un menu interactivo para el usuario.
 """
 
-from array import array
-
+from carrito import Carrito, StockInsuficiente
+from estadisticas import mas_caros, texto_resumen
 from modelos import CLIENTES_DISPONIBLES, Recomendacion
 from prolog_bridge import MotorPrologo
 from scala_bridge import MotorScala
+from similitud import MotorSimilitud
 
 
 def preparar_pipeline(cliente):
@@ -29,20 +30,6 @@ def preparar_pipeline(cliente):
     return cotizacion.catalogo, motor_prolog
 
 
-def resumen_precios(catalogo) -> str:
-    # "Arreglos": a diferencia de una lista generica, array.array
-    # guarda solo numeros de un tipo fijo ("d" = double), igual que
-    # los arreglos de precios de un lenguaje tipado.
-    precios = array("d", [producto.precio for producto in catalogo])
-    if not precios:
-        return "catalogo vacio"
-    return (
-        f"min=${min(precios):.2f}  "
-        f"max=${max(precios):.2f}  "
-        f"promedio=${sum(precios) / len(precios):.2f}"
-    )
-
-
 def mostrar_catalogo(catalogo) -> None:
     print("\n=== CATALOGO (recibido desde Scala) ===")
     for indice, producto in enumerate(catalogo, start=1):
@@ -53,7 +40,8 @@ def mostrar_catalogo(catalogo) -> None:
             f"${producto.precio:>8.2f} -> ${producto.precio_final:>8.2f} {descuento:>4}  "
             f"({disponibilidad})"
         )
-    print(f" Resumen de precios: {resumen_precios(catalogo)}")
+    print(f" Resumen de precios: {texto_resumen(catalogo)}")
+    print(" Mas caros: " + ", ".join(p.nombre for p in mas_caros(catalogo)))
 
 
 def elegir_cliente():
@@ -79,12 +67,12 @@ def consultar_recomendacion(motor_prolog: MotorPrologo, producto) -> Recomendaci
     )
 
 
-def mostrar_total(cliente, carrito: dict) -> None:
+def mostrar_total(cliente, carrito: Carrito) -> None:
     if not carrito:
         print("El carrito esta vacio.")
         return
     print("\nScala esta calculando el total del carrito...")
-    cotizacion = MotorScala().cotizar(cliente.tipo, cliente.nombre, carrito)
+    cotizacion = MotorScala().cotizar(cliente.tipo, cliente.nombre, carrito.como_dict())
     print(f"\n=== CARRITO DE {cliente.nombre} (cliente {cliente.tipo}) ===")
     for linea in cotizacion.lineas:
         print(f" {linea.producto.nombre:<22} x{linea.cantidad:<3} "
@@ -95,8 +83,9 @@ def mostrar_total(cliente, carrito: dict) -> None:
 
 
 def menu_recomendaciones(catalogo, motor_prolog: MotorPrologo, cliente) -> None:
+    similitud = MotorSimilitud(catalogo, motor_prolog.exportar_red())
     indice_por_numero = {str(i): p for i, p in enumerate(catalogo, start=1)}
-    carrito = {}  # {id_producto: cantidad}
+    carrito = Carrito()
     while True:
         print("\nOpciones:  <numero> ver recomendacion  |  a <numero> agregar al carrito")
         entrada_usuario = input("           carrito  |  catalogo  |  salir\n> ").strip().lower()
@@ -118,20 +107,26 @@ def menu_recomendaciones(catalogo, motor_prolog: MotorPrologo, cliente) -> None:
 
         producto = indice_por_numero[numero]
         if agregar:
-            if carrito.get(producto.id, 0) >= producto.stock:
+            try:
+                cantidad = carrito.agregar(producto)
+            except StockInsuficiente:
                 print(f"No hay stock suficiente de {producto.nombre}.")
                 continue
-            carrito[producto.id] = carrito.get(producto.id, 0) + 1
-            print(f"Agregado {producto.nombre} (x{carrito[producto.id]}).")
+            print(f"Agregado {producto.nombre} (x{cantidad}).")
 
         print(f"\nConsultando Modulo Prolog para '{producto.nombre}'...")
         recomendacion = consultar_recomendacion(motor_prolog, producto)
         if agregar:
             print(f" Prolog sugiere acompanarlo con: {', '.join(recomendacion.accesorios) or 'nada'}")
+            ids = [id_ for id_, _ in carrito]
+            print(" NumPy sugiere ademas: " + ", ".join(
+                f"{p.nombre} ({s:.2f})" for p, s in similitud.para_carrito(ids)))
             continue
         print(f" Herencia: {' -> '.join(recomendacion.categorias_heredadas)}")
         print(f" Propiedades: {', '.join(recomendacion.propiedades)}")
         print(f" {recomendacion.resumen()}")
+        print(" Productos parecidos (similitud coseno, NumPy): " + ", ".join(
+            f"{p.nombre} ({s:.2f})" for p, s in similitud.parecidos(producto)))
 
 
 def main() -> None:
